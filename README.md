@@ -1,6 +1,6 @@
 # inventory-report
 
-Reads a CSV of stock and recent sales and prints the items that are about to
+Reads stock and recent sales from a CSV file or a web API and prints the items that are about to
 run out, followed by the items that are not selling at all.
 
 ## Quick start
@@ -68,6 +68,38 @@ sku,name,on_hand,sold_last_30_days
 BAL-001,Red Balloon 12in,40,300
 ```
 
+## Read from an API
+
+Instead of a CSV file, the tool can read items from a web address that returns
+JSON. To try it without a real API, start the demo server, which serves
+`sample_inventory.csv` from your own computer:
+
+```bash
+python3 serve_sample.py
+```
+
+Then, in a second terminal:
+
+```bash
+python3 inventory_report.py --url http://127.0.0.1:8000/items
+```
+
+The address must return a list of items, or an object with an `items` list.
+Each item has the same four fields as a CSV row:
+
+```json
+[
+  {"sku": "BAL-001", "name": "Red Balloon 12in", "on_hand": 40, "sold_last_30_days": 300}
+]
+```
+
+If the API needs a token, put it in the `INVENTORY_API_TOKEN` environment
+variable and it is sent as an `Authorization: Bearer` header. The token is
+only sent over `https`, or to an address on your own computer.
+
+The tool reads one address and one response. It does not follow redirects or
+fetch further pages, and it gives up after 10 seconds.
+
 ## Options
 
 ```bash
@@ -81,6 +113,7 @@ python3 inventory_report.py sample_inventory.csv --csv report.csv
 | `--low-days N` | Flags items with fewer than N days of stock | 14 |
 | `--cover-days N` | Days of stock a reorder should bring an item up to | 30 |
 | `--csv FILE` | Also saves the flagged rows to a CSV file | off |
+| `--url ADDRESS` | Reads items from a web API instead of a CSV file | off |
 
 ## How the numbers are worked out
 
@@ -114,9 +147,11 @@ pytest
 |---|---|
 | `inventory_report.py` | The report tool |
 | `generate_sample.py` | Makes up practice data |
+| `serve_sample.py` | Demo API server to try `--url` against |
 | `sample_inventory.csv` | Seven items to try first |
-| `test_*.py` | Tests for both scripts |
+| `test_*.py` | Tests for all three scripts |
 
 ## Ideas for next steps
 
-- Read the data from an API instead of a file.
+- Fetch every page from an API that splits its items across pages.
+- Let `--url` map an API's own field names onto the four the tool needs.

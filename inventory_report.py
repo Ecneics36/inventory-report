@@ -4,14 +4,20 @@ Usage:
     python inventory_report.py sample_inventory.csv
     python inventory_report.py sample_inventory.csv --low-days 21 --cover-days 45
     python inventory_report.py sample_inventory.csv --csv report.csv
+    python inventory_report.py --url http://127.0.0.1:8000/items
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
+import os
 import sys
+import urllib.parse
+import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -21,10 +27,17 @@ DEFAULT_LOW_DAYS = 14
 DEFAULT_COVER_DAYS = 30
 REQUIRED_COLUMNS = ("sku", "name", "on_hand", "sold_last_30_days")
 
-GETTING_STARTED = f"""\
-inventory_report: report low stock and dead stock from a CSV file.
+# The token is read from the environment, never from a command-line option,
+# so it does not end up in shell history.
+API_TOKEN_ENV = "INVENTORY_API_TOKEN"
+API_TIMEOUT_SECONDS = 10
+MAX_RESPONSE_BYTES = 20 * 1024 * 1024
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 
-No CSV file was given. To see it work, run it on the sample data:
+GETTING_STARTED = f"""\
+inventory_report: report low stock and dead stock from a CSV file or a web API.
+
+No CSV file or --url was given. To see it work, run it on the sample data:
 
     python3 inventory_report.py sample_inventory.csv
 
@@ -63,6 +76,42 @@ class Item:
         return max(0, math.ceil(needed))
 
 
+def parse_whole_number(value: object, field: str) -> int:
+    """A whole number from a CSV cell ("12") or a JSON value (12 or 12.0).
+
+    Rejects anything that would be silently bent into a number: true/false,
+    and fractions such as 3.7.
+    """
+    problem = ValueError(f"{field} must be a whole number, not {value!r}")
+    if isinstance(value, bool):
+        raise problem
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise problem
+        return int(value)
+    if isinstance(value, (int, str)):
+        try:
+            return int(value)
+        except ValueError:
+            raise problem from None
+    raise problem
+
+
+def item_from_record(record: Mapping[str, object]) -> Item:
+    """Build an item from one CSV row or one JSON object."""
+    missing = [field for field in REQUIRED_COLUMNS if record.get(field) is None]
+    if missing:
+        raise ValueError(f"missing {', '.join(missing)}")
+    return Item(
+        sku=str(record["sku"]).strip(),
+        name=str(record["name"]).strip(),
+        on_hand=parse_whole_number(record["on_hand"], "on_hand"),
+        sold_last_30_days=parse_whole_number(
+            record["sold_last_30_days"], "sold_last_30_days"
+        ),
+    )
+
+
 def load_items(path: Path) -> list[Item]:
     """Read items from a CSV file, failing loudly on a bad file or row."""
     with path.open(newline="", encoding="utf-8-sig") as handle:
@@ -75,17 +124,76 @@ def load_items(path: Path) -> list[Item]:
         # Row 1 is the header, so the first data row is row 2.
         for row_number, row in enumerate(reader, start=2):
             try:
-                items.append(
-                    Item(
-                        sku=row["sku"].strip(),
-                        name=row["name"].strip(),
-                        on_hand=int(row["on_hand"]),
-                        sold_last_30_days=int(row["sold_last_30_days"]),
-                    )
-                )
-            except (TypeError, ValueError) as error:
+                items.append(item_from_record(row))
+            except ValueError as error:
                 raise ValueError(f"{path} row {row_number}: {error}") from error
         return items
+
+
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Fail on a redirect instead of following it.
+
+    Following one would send the API token on to whatever address the server
+    names, so a redirect is reported as an error and the user fixes the URL.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch_items(url: str, token: Optional[str] = None) -> list[Item]:
+    """Read items from a web API that returns JSON.
+
+    The response is either a list of items or an object with an "items" list.
+    Each item is an object with the same four fields as a CSV row. When a
+    token is given it is sent as an "Authorization: Bearer" header.
+    """
+    address = urllib.parse.urlsplit(url)
+    if address.scheme not in ("http", "https") or not address.hostname:
+        raise ValueError(f"{url} is not an http or https address")
+    if token and address.scheme == "http" and address.hostname not in LOCAL_HOSTS:
+        raise ValueError(
+            f"refusing to send {API_TOKEN_ENV} over plain http; use an https address"
+        )
+
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
+    opener = urllib.request.build_opener(_RefuseRedirects)
+
+    try:
+        with opener.open(request, timeout=API_TIMEOUT_SECONDS) as response:
+            body = response.read(MAX_RESPONSE_BYTES + 1)
+    except OSError as error:  # connection failures, timeouts and HTTP errors
+        raise ValueError(f"could not read {url}: {error}") from error
+    if len(body) > MAX_RESPONSE_BYTES:
+        raise ValueError(f"{url} returned more than {MAX_RESPONSE_BYTES} bytes")
+
+    try:
+        data = json.loads(body)
+    except ValueError as error:
+        raise ValueError(f"{url} did not return JSON: {error}") from error
+    return items_from_json(data, url)
+
+
+def items_from_json(data: object, source: str) -> list[Item]:
+    """Turn decoded JSON into items; source names where it came from in errors."""
+    records = data.get("items") if isinstance(data, dict) else data
+    if not isinstance(records, list):
+        raise ValueError(
+            f'{source} must return a list of items, or an object with an "items" list'
+        )
+
+    items = []
+    for number, record in enumerate(records, start=1):
+        if not isinstance(record, dict):
+            raise ValueError(f"{source} item {number}: expected an object")
+        try:
+            items.append(item_from_record(record))
+        except ValueError as error:
+            raise ValueError(f"{source} item {number}: {error}") from error
+    return items
 
 
 def find_low_stock(items: list[Item], low_days: float) -> list[Item]:
@@ -250,18 +358,34 @@ def main(argv: Optional[list[str]] = None) -> int:
         metavar="FILE",
         help="also save the low and dead stock rows to this CSV file",
     )
+    parser.add_argument(
+        "--url",
+        metavar="ADDRESS",
+        help="read items as JSON from this web address instead of a CSV file; "
+        f"set {API_TOKEN_ENV} in the environment if the API needs a token",
+    )
     args = parser.parse_args(argv)
 
-    if args.csv_file is None:
+    if args.csv_file is None and args.url is None:
         print(GETTING_STARTED, file=sys.stderr)
         return 2
+    if args.csv_file is not None and args.url is not None:
+        print("error: give a CSV file or --url, not both", file=sys.stderr)
+        return 2
 
-    if args.csv_out is not None and args.csv_out.resolve() == args.csv_file.resolve():
+    if (
+        args.csv_out is not None
+        and args.csv_file is not None
+        and args.csv_out.resolve() == args.csv_file.resolve()
+    ):
         print("error: --csv would overwrite the input file", file=sys.stderr)
         return 1
 
     try:
-        items = load_items(args.csv_file)
+        if args.url is not None:
+            items = fetch_items(args.url, token=os.environ.get(API_TOKEN_ENV))
+        else:
+            items = load_items(args.csv_file)
     except (OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
