@@ -97,8 +97,39 @@ If the API needs a token, put it in the `INVENTORY_API_TOKEN` environment
 variable and it is sent as an `Authorization: Bearer` header. The token is
 only sent over `https`, or to an address on your own computer.
 
-The tool reads one address and one response. It does not follow redirects or
-fetch further pages, and it gives up after 10 seconds.
+The tool does not follow redirects, and it gives up on a response after 10
+seconds.
+
+### APIs that return items a page at a time
+
+If a response says where the next page is, the tool fetches that too, and
+keeps going until a response names no next page. It understands two common
+ways of saying it:
+
+- a `next` field beside the `items` list, holding the next page's address
+  (`null` or missing on the last page):
+
+  ```json
+  {"items": [{"sku": "BAL-001", "name": "Red Balloon 12in", "on_hand": 40, "sold_last_30_days": 300}],
+   "next": "/items?page=2"}
+  ```
+
+- a `Link` response header with `rel="next"`, as GitHub's API uses.
+
+To try it, serve a bigger file a page at a time, then run the same report
+command as before:
+
+```bash
+python3 generate_sample.py practice.csv --count 500
+python3 serve_sample.py practice.csv --page-size 50
+```
+
+The next page must be on the same site as the address you gave. Because a
+token is sent with every page, a link to anywhere else is an error. The tool
+also stops with an error if the pages loop, or after 1,000 pages.
+
+APIs that are paged by a page number or an offset, with no next link in the
+response, are not supported.
 
 ## Options
 
@@ -153,5 +184,5 @@ pytest
 
 ## Ideas for next steps
 
-- Fetch every page from an API that splits its items across pages.
+- Support APIs paged by page number or offset, with no next link.
 - Let `--url` map an API's own field names onto the four the tool needs.

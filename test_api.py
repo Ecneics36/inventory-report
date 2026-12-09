@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+import inventory_report
 from inventory_report import (
     API_TOKEN_ENV,
     Item,
@@ -20,7 +21,7 @@ from inventory_report import (
     main,
     parse_whole_number,
 )
-from serve_sample import make_server
+from serve_sample import make_server, page_of
 
 WIDGET = Item("A-1", "Widget", on_hand=3, sold_last_30_days=30)
 WIDGET_JSON = {"sku": "A-1", "name": "Widget", "on_hand": 3, "sold_last_30_days": 30}
@@ -132,6 +133,203 @@ def test_fetch_does_not_follow_a_redirect_or_pass_the_token_on(scripted_api):
     with pytest.raises(ValueError, match="302"):
         fetch_items(url, token="s3cret")
     assert len(scripted_api.seen) == 1
+
+
+def numbered_items(count):
+    return [Item(f"A-{n}", f"Widget {n}", on_hand=n, sold_last_30_days=30) for n in range(1, count + 1)]
+
+
+def as_json(items):
+    return [
+        {"sku": i.sku, "name": i.name, "on_hand": i.on_hand, "sold_last_30_days": i.sold_last_30_days}
+        for i in items
+    ]
+
+
+@pytest.fixture
+def paged_api():
+    """Start the demo server in paged mode: paged_api(items, page_size) -> URL."""
+    servers = []
+
+    def start(items, page_size):
+        server = make_server(items, port=0, page_size=page_size)
+        servers.append(server)
+        return run_in_background(server) + "/items"
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+# Every split of five items: one per page, an uneven last page, an exact
+# fit, and a page bigger than the whole list.
+@pytest.mark.parametrize("page_size", [1, 2, 3, 4, 5, 6])
+def test_fetch_collects_every_page_in_order(paged_api, page_size):
+    items = numbered_items(5)
+    assert fetch_items(paged_api(items, page_size)) == items
+
+
+def test_fetch_of_a_paged_api_with_no_items_is_empty(paged_api):
+    assert fetch_items(paged_api([], 10)) == []
+
+
+@pytest.mark.parametrize(
+    "count, page_size, page, expected_skus, has_next",
+    [
+        (5, 2, 1, ["A-1", "A-2"], True),
+        (5, 2, 3, ["A-5"], False),  # uneven last page
+        (4, 2, 2, ["A-3", "A-4"], False),  # exact fit: no empty extra page
+        (4, 2, 3, [], False),  # past the end
+    ],
+)
+def test_demo_server_pages(count, page_size, page, expected_skus, has_next):
+    answer = page_of(as_json(numbered_items(count)), page, page_size)
+    assert [record["sku"] for record in answer["items"]] == expected_skus
+    assert (answer["next"] is not None) == has_next
+
+
+@pytest.mark.parametrize("page", ["0", "-1", "two", "1.5", ""])
+def test_demo_server_rejects_a_bad_page_number(paged_api, page):
+    with pytest.raises(ValueError, match="400"):
+        fetch_items(f"{paged_api(numbered_items(3), 2)}?page={page}")
+
+
+def test_fetch_follows_a_link_header_on_a_plain_list(scripted_api):
+    first, second, third = numbered_items(3)
+    scripted_api("/items?page=3", as_json([third]), headers={"Link": '</items?page=2>; rel="prev"'})
+    scripted_api(
+        "/items?page=2",
+        as_json([second]),
+        headers={"Link": '</items>; rel="prev", </items?page=3>; rel="next"'},
+    )
+    url = scripted_api("/items", as_json([first]), headers={"Link": '</items?page=2>; rel="next"'})
+    assert fetch_items(url) == [first, second, third]
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "<{next}>; rel=next",  # unquoted
+        '<{next}>; rel="last next"',  # several relations
+        '<{next}>;rel="NEXT";title="more"',  # no spaces, other parameters
+        '</items>; rel="first", <{next}>; rel="next"',  # not the first entry
+    ],
+)
+def test_link_header_spellings_that_mean_next(scripted_api, header):
+    first, second = numbered_items(2)
+    scripted_api("/page2", as_json([second]))
+    url = scripted_api("/items", as_json([first]), headers={"Link": header.format(next="/page2")})
+    assert fetch_items(url) == [first, second]
+
+
+@pytest.mark.parametrize("header", ['</page2>; rel="prev"', '</page2>; rel="nextish"', "</page2>", ""])
+def test_link_headers_that_do_not_mean_next(scripted_api, header):
+    (only,) = numbered_items(1)
+    url = scripted_api("/items", as_json([only]), headers={"Link": header})
+    assert fetch_items(url) == [only]
+    assert len(scripted_api.seen) == 1
+
+
+def test_next_field_in_the_body_wins_over_the_link_header(scripted_api):
+    first, second = numbered_items(2)
+    scripted_api("/from-body", {"items": as_json([second])})
+    url = scripted_api(
+        "/items",
+        {"items": as_json([first]), "next": "/from-body"},
+        headers={"Link": '</from-header>; rel="next"'},
+    )
+    assert fetch_items(url) == [first, second]
+
+
+@pytest.mark.parametrize("last_page_next", [None, ""])
+def test_an_empty_next_field_ends_the_pages(scripted_api, last_page_next):
+    (only,) = numbered_items(1)
+    url = scripted_api("/items", {"items": as_json([only]), "next": last_page_next})
+    assert fetch_items(url) == [only]
+
+
+def test_fetch_follows_an_absolute_next_link_on_the_same_site(scripted_api):
+    first, second = numbered_items(2)
+    second_url = scripted_api("/page2", {"items": as_json([second])})
+    url = scripted_api("/items", {"items": as_json([first]), "next": second_url})
+    assert fetch_items(url) == [first, second]
+
+
+def test_fetch_sends_the_token_with_every_page(scripted_api):
+    first, second = numbered_items(2)
+    scripted_api("/page2", {"items": as_json([second])})
+    url = scripted_api("/items", {"items": as_json([first]), "next": "/page2"})
+    fetch_items(url, token="s3cret")
+    assert [seen["Authorization"] for seen in scripted_api.seen] == ["Bearer s3cret"] * 2
+
+
+@pytest.mark.parametrize(
+    "elsewhere",
+    [
+        "http://example.com/items?page=2",  # another host
+        "//example.com/items?page=2",  # another host, scheme-relative
+        "https://127.0.0.1:{port}/page2",  # same host and port, other scheme
+        "http://127.0.0.1:1/page2",  # same host, other port
+        "http://localhost:{port}/page2",  # another name for the same computer
+        "file:///etc/passwd",
+    ],
+)
+def test_fetch_refuses_a_next_page_on_a_different_site(scripted_api, elsewhere):
+    (first,) = numbered_items(1)
+    url = scripted_api("/items", {"items": as_json([first]), "next": "placeholder"})
+    port = url.split(":")[2].split("/")[0]
+    scripted_api("/items", {"items": as_json([first]), "next": elsewhere.format(port=port)})
+
+    # Refused before any connection is made, so the token goes nowhere else.
+    with pytest.raises(ValueError, match="different site"):
+        fetch_items(url, token="s3cret")
+    assert len(scripted_api.seen) == 1
+
+
+def test_fetch_stops_when_pages_loop(scripted_api):
+    (first,) = numbered_items(1)
+    scripted_api("/page2", {"items": as_json([first]), "next": "/items"})
+    url = scripted_api("/items", {"items": as_json([first]), "next": "/page2"})
+    with pytest.raises(ValueError, match="loop back"):
+        fetch_items(url)
+    assert len(scripted_api.seen) == 2
+
+
+@pytest.mark.parametrize("pages, allowed", [(3, True), (4, False)])
+def test_fetch_allows_exactly_max_pages(scripted_api, monkeypatch, pages, allowed):
+    monkeypatch.setattr(inventory_report, "MAX_PAGES", 3)
+    items = numbered_items(pages)
+    for number, item in enumerate(items, start=1):
+        next_link = f"/page{number + 1}" if number < pages else None
+        scripted_api(f"/page{number}", {"items": as_json([item]), "next": next_link})
+    url = scripted_api("/page1", {"items": as_json([items[0]]), "next": "/page2" if pages > 1 else None})
+
+    if allowed:
+        assert fetch_items(url) == items
+    else:
+        with pytest.raises(ValueError, match="more than 3 pages"):
+            fetch_items(url)
+        assert len(scripted_api.seen) == 3
+
+
+def test_next_link_that_is_not_text_is_an_error(scripted_api):
+    url = scripted_api("/items", {"items": [], "next": 2})
+    with pytest.raises(ValueError, match="not text"):
+        fetch_items(url)
+
+
+def test_a_bad_item_on_a_later_page_names_that_page(scripted_api):
+    (first,) = numbered_items(1)
+    scripted_api("/page2", {"items": [{"sku": "A-2"}]})
+    url = scripted_api("/items", {"items": as_json([first]), "next": "/page2"})
+    with pytest.raises(ValueError, match=r"/page2 item 1: missing name"):
+        fetch_items(url)
+
+
+def test_main_url_reports_on_every_page(paged_api, capsys):
+    assert main(["--url", paged_api(numbered_items(5), 2)]) == 0
+    assert "5 of 5 items" in capsys.readouterr().out
 
 
 def test_fetch_reports_a_server_that_is_not_running():

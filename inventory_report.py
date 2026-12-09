@@ -14,6 +14,7 @@ import csv
 import json
 import math
 import os
+import re
 import sys
 import urllib.parse
 import urllib.request
@@ -33,6 +34,10 @@ API_TOKEN_ENV = "INVENTORY_API_TOKEN"
 API_TIMEOUT_SECONDS = 10
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+# A stop for an API whose pages never end.
+MAX_PAGES = 1000
+# One entry of a Link header: "<address>" followed by its ";name=value" parts.
+LINK_HEADER_ENTRY = re.compile(r"<([^>]*)>([^,<]*)")
 
 GETTING_STARTED = f"""\
 inventory_report: report low stock and dead stock from a CSV file or a web API.
@@ -142,11 +147,14 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
 
 
 def fetch_items(url: str, token: Optional[str] = None) -> list[Item]:
-    """Read items from a web API that returns JSON.
+    """Read items from a web API that returns JSON, following every page.
 
-    The response is either a list of items or an object with an "items" list.
+    Each response is either a list of items or an object with an "items" list.
     Each item is an object with the same four fields as a CSV row. When a
     token is given it is sent as an "Authorization: Bearer" header.
+
+    If a response names a next page (see next_page_url), that page is fetched
+    too, until a response names none.
     """
     address = urllib.parse.urlsplit(url)
     if address.scheme not in ("http", "https") or not address.hostname:
@@ -156,6 +164,24 @@ def fetch_items(url: str, token: Optional[str] = None) -> list[Item]:
             f"refusing to send {API_TOKEN_ENV} over plain http; use an https address"
         )
 
+    items: list[Item] = []
+    fetched: set[str] = set()
+    page_url: Optional[str] = url
+    while page_url is not None:
+        if page_url in fetched:
+            raise ValueError(f"{url} pages loop back to {page_url}")
+        if len(fetched) >= MAX_PAGES:
+            raise ValueError(f"{url} has more than {MAX_PAGES} pages")
+        fetched.add(page_url)
+
+        data, link_header = _fetch_json(page_url, token)
+        items += items_from_json(data, page_url)
+        page_url = next_page_url(page_url, data, link_header, first_url=url)
+    return items
+
+
+def _fetch_json(url: str, token: Optional[str]) -> tuple[object, str]:
+    """One response: its decoded JSON and its Link header ("" if none)."""
     headers = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -165,16 +191,62 @@ def fetch_items(url: str, token: Optional[str] = None) -> list[Item]:
     try:
         with opener.open(request, timeout=API_TIMEOUT_SECONDS) as response:
             body = response.read(MAX_RESPONSE_BYTES + 1)
+            link_header = ", ".join(response.headers.get_all("Link") or [])
     except OSError as error:  # connection failures, timeouts and HTTP errors
         raise ValueError(f"could not read {url}: {error}") from error
     if len(body) > MAX_RESPONSE_BYTES:
         raise ValueError(f"{url} returned more than {MAX_RESPONSE_BYTES} bytes")
 
     try:
-        data = json.loads(body)
+        return json.loads(body), link_header
     except ValueError as error:
         raise ValueError(f"{url} did not return JSON: {error}") from error
-    return items_from_json(data, url)
+
+
+def _origin(url: str) -> tuple[str, Optional[str], Optional[int]]:
+    """The scheme, host and port a URL points at."""
+    address = urllib.parse.urlsplit(url)
+    default_port = {"http": 80, "https": 443}.get(address.scheme)
+    return address.scheme, address.hostname, address.port or default_port
+
+
+def _next_link_from_header(link_header: str) -> Optional[str]:
+    """The rel="next" target of a Link header, e.g. <...?page=2>; rel="next"."""
+    for target, parameters in LINK_HEADER_ENTRY.findall(link_header):
+        for parameter in parameters.split(";"):
+            name, _, value = parameter.partition("=")
+            if name.strip().lower() == "rel":
+                if "next" in value.strip().strip('"').lower().split():
+                    return target
+    return None
+
+
+def next_page_url(
+    page_url: str, data: object, link_header: str, first_url: str
+) -> Optional[str]:
+    """The address of the page after this one, or None on the last page.
+
+    Two common conventions are understood. A "next" field in a JSON object is
+    used if present; otherwise a Link header with rel="next". The link may be
+    relative to the current page.
+
+    The next page must be on the same site as first_url. An API token is sent
+    with every page, so a link elsewhere is refused instead of followed.
+    """
+    link = data.get("next") if isinstance(data, dict) else None
+    if link is None or link == "":
+        link = _next_link_from_header(link_header)
+    if link is None:
+        return None
+    if not isinstance(link, str):
+        raise ValueError(f"{page_url} has a next page link that is not text: {link!r}")
+
+    next_url = urllib.parse.urljoin(page_url, link)
+    if _origin(next_url) != _origin(first_url):
+        raise ValueError(
+            f"{page_url} links to a next page on a different site: {next_url}"
+        )
+    return next_url
 
 
 def items_from_json(data: object, source: str) -> list[Item]:
