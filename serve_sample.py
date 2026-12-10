@@ -16,13 +16,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, urlsplit
 
-from inventory_report import Item, load_items
+from inventory_report import Item, item_to_record, load_items
 
 DEFAULT_PORT = 8000
 ITEMS_PATH = "/items"
@@ -52,7 +51,7 @@ def make_server(
     Pass port 0 to let the operating system pick a free port; read the one it
     chose from server.server_address[1].
     """
-    records = [asdict(item) for item in items]
+    records = [item_to_record(item) for item in items]
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):

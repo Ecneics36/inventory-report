@@ -1,7 +1,8 @@
 # inventory-report
 
-Reads stock and recent sales from a CSV file or a web API and prints the items that are about to
-run out, followed by the items that are not selling at all.
+Reads stock and recent sales from a CSV file or a web API and prints what to
+reorder now, how much and from whom, followed by the items that are not
+selling at all.
 
 ## Quick start
 
@@ -14,27 +15,47 @@ python3 inventory_report.py sample_inventory.csv
 That prints:
 
 ```
-3 of 7 items have under 14 days of stock:
+4 of 7 items will have under 14 days of stock by the time a new order arrives:
 
-+---------+-----------------------+---------+-----------+---------+
-| SKU     | Name                  | On hand | Days left | Reorder |
-+---------+-----------------------+---------+-----------+---------+
-| STR-030 | Crepe Streamer Gold   |       0 |       0.0 |      20 |
-+---------+-----------------------+---------+-----------+---------+
-| BAL-001 | Red Balloon 12in      |      40 |       4.0 |     260 |
-+---------+-----------------------+---------+-----------+---------+
-| CND-010 | Birthday Candles 24ct |      12 |       8.0 |      33 |
-+---------+-----------------------+---------+-----------+---------+
+Balloon Barn: 1 item, reorder cost 34.80
 
-Reorder brings each item up to 30 days of stock.
++---------+------------------+---------+-----------+-----------+--------+---------+-------+
+| SKU     | Name             | On hand | Days left | Lead time | Status | Reorder |  Cost |
++---------+------------------+---------+-----------+-----------+--------+---------+-------+
+| BAL-001 | Red Balloon 12in |      40 |       4.0 |         3 | Low    |     290 | 34.80 |
++---------+------------------+---------+-----------+-----------+--------+---------+-------+
+
+Paper Goods Direct: 1 item, reorder cost 243.60
+
++---------+---------------------+---------+-----------+-----------+--------+---------+--------+
+| SKU     | Name                | On hand | Days left | Lead time | Status | Reorder |   Cost |
++---------+---------------------+---------+-----------+-----------+--------+---------+--------+
+| NAP-050 | Napkins White 100ct |      60 |      15.0 |        14 | Low    |     116 | 243.60 |
++---------+---------------------+---------+-----------+-----------+--------+---------+--------+
+
+Party Wholesale Co: 2 items, reorder cost 102.25
+
++---------+-----------------------+---------+-----------+-----------+--------------+---------+-------+
+| SKU     | Name                  | On hand | Days left | Lead time | Status       | Reorder |  Cost |
++---------+-----------------------+---------+-----------+-----------+--------------+---------+-------+
+| STR-030 | Crepe Streamer Gold   |       0 |       0.0 |         7 | Out of stock |      20 | 19.00 |
++---------+-----------------------+---------+-----------+-----------+--------------+---------+-------+
+| CND-010 | Birthday Candles 24ct |       6 |       4.0 |         7 | Will run out |      45 | 83.25 |
++---------+-----------------------+---------+-----------+-----------+--------------+---------+-------+
+
+Total reorder cost: 380.65
+Reorder brings each item up to 30 days of stock on the day the order arrives.
+Will run out: stock ends before a new order could arrive.
 
 1 of 7 items have stock but no sales in the last 30 days:
 
-+---------+--------------------+---------+
-| SKU     | Name               | On hand |
-+---------+--------------------+---------+
-| HAT-040 | Party Hat Assorted |      75 |
-+---------+--------------------+---------+
++---------+--------------------+--------------------+---------+-------+
+| SKU     | Name               | Supplier           | On hand | Value |
++---------+--------------------+--------------------+---------+-------+
+| HAT-040 | Party Hat Assorted | Party Wholesale Co |      75 | 45.00 |
++---------+--------------------+--------------------+---------+-------+
+
+Dead stock value: 45.00
 ```
 
 ## Try it on more data
@@ -48,13 +69,14 @@ python3 inventory_report.py practice.csv
 ```
 
 The made-up items are a mix: about 65% healthy, 20% running low, 5% out of
-stock and 10% dead stock. The same `--count` and `--seed` always produce the
+stock and 10% dead stock. They come from four made-up suppliers with lead
+times from 3 to 30 days, and each has a unit cost. The same `--count` and `--seed` always produce the
 same file, so pass a different `--seed` to get different items. An existing
 file is only replaced if you add `--force`.
 
 ## Use your own data
 
-Your CSV needs a header row with these four columns. Extra columns are ignored.
+Your CSV needs a header row with these four columns:
 
 | Column | Meaning |
 |---|---|
@@ -67,6 +89,22 @@ Your CSV needs a header row with these four columns. Extra columns are ignored.
 sku,name,on_hand,sold_last_30_days
 BAL-001,Red Balloon 12in,40,300
 ```
+
+It can also have any of these three. Each one adds something to the report,
+and a cell can be left empty for an item you don't have the detail for:
+
+| Column | Meaning | What it adds |
+|---|---|---|
+| `lead_time_days` | Whole days a new order takes to arrive | Items are flagged early enough to reorder in time, and the reorder covers what sells while you wait |
+| `unit_cost` | What one unit costs you, as a plain number such as `4.50` | The cost of each reorder, and the money tied up in dead stock |
+| `supplier` | Who you buy the item from | One reorder table per supplier |
+
+```
+sku,name,on_hand,sold_last_30_days,lead_time_days,unit_cost,supplier
+BAL-001,Red Balloon 12in,40,300,3,0.12,Balloon Barn
+```
+
+Any other columns are ignored.
 
 ## Read from an API
 
@@ -85,13 +123,16 @@ python3 inventory_report.py --url http://127.0.0.1:8000/items
 ```
 
 The address must return a list of items, or an object with an `items` list.
-Each item has the same four fields as a CSV row:
+Each item has the same fields as a CSV row, and the same three are optional:
 
 ```json
 [
-  {"sku": "BAL-001", "name": "Red Balloon 12in", "on_hand": 40, "sold_last_30_days": 300}
+  {"sku": "BAL-001", "name": "Red Balloon 12in", "on_hand": 40, "sold_last_30_days": 300,
+   "lead_time_days": 3, "unit_cost": "0.12", "supplier": "Balloon Barn"}
 ]
 ```
+
+`unit_cost` can be a number or text; text such as `"0.12"` is exact.
 
 If the API needs a token, put it in the `INVENTORY_API_TOKEN` environment
 variable and it is sent as an `Authorization: Bearer` header. The token is
@@ -141,7 +182,7 @@ python3 inventory_report.py sample_inventory.csv --csv report.csv
 
 | Option | What it does | Default |
 |---|---|---|
-| `--low-days N` | Flags items with fewer than N days of stock | 14 |
+| `--low-days N` | Flags items that would have fewer than N days of stock when a new order arrives | 14 |
 | `--cover-days N` | Days of stock a reorder should bring an item up to | 30 |
 | `--csv FILE` | Also saves the flagged rows to a CSV file | off |
 | `--url ADDRESS` | Reads items from a web API instead of a CSV file | off |
@@ -151,15 +192,39 @@ python3 inventory_report.py sample_inventory.csv --csv report.csv
 - **Days left** is `on_hand` divided by average daily sales over the last 30
   days. Items with no recent sales are never flagged as low, because they have
   no run-out date.
-- **Reorder** is the number of units that brings an item up to `--cover-days`
-  of stock at the same sales rate, rounded up to a whole unit. It ignores
-  supplier lead time, stock already on order and case-pack sizes.
+- **An item is flagged** when it would have fewer than `--low-days` of stock
+  left on the day an order placed today arrives: days left, minus the lead
+  time, is under the limit. An item with no lead time is treated as if an
+  order arrived today, so it is flagged on days left alone. In the sample,
+  the napkins have 15 days of stock, which clears a 14-day limit, but their
+  supplier takes 14 days, so they are flagged.
+- **Status** says why an item is on the list, and the list is ordered by it,
+  most urgent first:
+
+  | Status | Meaning |
+  |---|---|
+  | Out of stock | Nothing on hand |
+  | Will run out | Stock ends before a new order could arrive |
+  | Low | A new order would arrive in time, with less than the limit to spare |
+
+- **Reorder** is the number of units that gives the item `--cover-days` of
+  stock on the day the order arrives, rounded up to a whole unit. It replaces
+  what sells while the order is on its way. If the item runs out first, sales
+  stop until the order arrives, and those lost sales are not added to the
+  order. It ignores stock already on order and case-pack sizes.
+- **Cost** is the reorder quantity times `unit_cost`. Totals leave out items
+  with no unit cost and say how many.
+- **Suppliers** are listed A to Z, with items that have no supplier last.
 - **Dead stock** is any item with units on hand and no sales in the last 30
-  days, listed with the most units first. The section is left out when there
-  is none.
-- **The `--csv` file** has one row per flagged item, with a `status` of `low`
-  or `dead`. Dead rows leave `days_left` empty. The file is replaced if it
-  exists, and the report is still printed.
+  days. With unit costs, the item with the most money tied up comes first;
+  items with no unit cost follow, most units first. The section is left out
+  when there is none.
+- **The `--csv` file** has one row per flagged item: the low stock rows, most
+  urgent first, then the dead stock rows. It always has the same columns: the
+  seven input columns, then `status` (`out_of_stock`, `will_run_out`, `low`
+  or `dead`), `days_left`, `reorder`, `reorder_cost` and `stock_value`. A
+  value the input didn't give is left empty, and dead rows leave `days_left`
+  empty. The file is replaced if it exists, and the report is still printed.
 
 ## Running the tests
 

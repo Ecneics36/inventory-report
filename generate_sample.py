@@ -14,14 +14,16 @@ import csv
 import math
 import random
 import sys
+from decimal import Decimal
 from pathlib import Path
 from typing import Optional
 
 from inventory_report import (
     DEFAULT_LOW_DAYS,
-    REQUIRED_COLUMNS,
+    INPUT_COLUMNS,
     SALES_WINDOW_DAYS,
     Item,
+    item_to_record,
 )
 
 DEFAULT_COUNT = 50
@@ -43,6 +45,13 @@ PRODUCTS = [
     ("CON", "Confetti Bag"),
     ("TBL", "Table Cover"),
 ]
+# Each supplier and the days its orders take to arrive.
+SUPPLIERS = [
+    ("Balloon Barn", 3),
+    ("Party Wholesale Co", 7),
+    ("Paper Goods Direct", 14),
+    ("Celebration Imports", 30),
+]
 
 
 def make_item(rng: random.Random, number: int, kind: str) -> Item:
@@ -53,28 +62,39 @@ def make_item(rng: random.Random, number: int, kind: str) -> Item:
     low stock, lists "dead" items as dead stock, and leaves "healthy" alone.
     """
     prefix, product = rng.choice(PRODUCTS)
-    sku = f"{prefix}-{number:04d}"
-    name = f"{rng.choice(COLOURS)} {product}"
+    supplier, lead_time = rng.choice(SUPPLIERS)
+    details = {
+        "sku": f"{prefix}-{number:04d}",
+        "name": f"{rng.choice(COLOURS)} {product}",
+        "lead_time_days": lead_time,
+        # Between 0.25 and 25.00, built from whole cents so it is exact.
+        "unit_cost": Decimal(rng.randint(25, 2500)) / 100,
+        "supplier": supplier,
+    }
 
     if kind == "dead":
-        return Item(sku, name, on_hand=rng.randint(1, 400), sold_last_30_days=0)
+        return Item(on_hand=rng.randint(1, 400), sold_last_30_days=0, **details)
 
     sold = rng.randint(10, 300)
     daily_sales = sold / SALES_WINDOW_DAYS
+    # An item is low when it would have under DEFAULT_LOW_DAYS of stock left
+    # on the day a new order arrives, so the kinds are set by that number:
+    # days of stock minus the lead time.
     if kind == "out":
         on_hand = 0
     elif kind == "low":
-        # Rounding down keeps the item under the limit; at least one unit
-        # keeps it distinct from an "out" item.
-        days = rng.uniform(1, DEFAULT_LOW_DAYS - 1)
-        on_hand = max(1, math.floor(daily_sales * days))
+        # Anywhere from running out as the order arrives to just under the
+        # limit. Rounding down keeps the item under the limit; at least one
+        # unit keeps it distinct from an "out" item.
+        days_to_spare = rng.uniform(-lead_time, DEFAULT_LOW_DAYS - 1)
+        on_hand = max(1, math.floor(daily_sales * (lead_time + days_to_spare)))
     elif kind == "healthy":
         # Rounding up keeps the item over the limit.
-        days = rng.uniform(DEFAULT_LOW_DAYS + 1, 120)
-        on_hand = math.ceil(daily_sales * days)
+        days_to_spare = rng.uniform(DEFAULT_LOW_DAYS + 1, 120)
+        on_hand = math.ceil(daily_sales * (lead_time + days_to_spare))
     else:
         raise ValueError(f"unknown kind of item: {kind}")
-    return Item(sku, name, on_hand=on_hand, sold_last_30_days=sold)
+    return Item(on_hand=on_hand, sold_last_30_days=sold, **details)
 
 
 def generate_items(count: int, seed: int = DEFAULT_SEED) -> list[Item]:
@@ -88,10 +108,9 @@ def generate_items(count: int, seed: int = DEFAULT_SEED) -> list[Item]:
 
 def write_items(items: list[Item], path: Path) -> None:
     with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(REQUIRED_COLUMNS)
-        for item in items:
-            writer.writerow([item.sku, item.name, item.on_hand, item.sold_last_30_days])
+        writer = csv.DictWriter(handle, fieldnames=INPUT_COLUMNS)
+        writer.writeheader()
+        writer.writerows(item_to_record(item) for item in items)
 
 
 def main(argv: Optional[list[str]] = None) -> int:

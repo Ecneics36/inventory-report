@@ -184,9 +184,10 @@ def test_csv_report_has_low_rows_then_dead_rows(tmp_path):
 
     assert row_count == 2
     assert out.read_text(encoding="utf-8").splitlines() == [
-        "sku,name,on_hand,sold_last_30_days,status,days_left,reorder",
-        "LOW,Item LOW,3,30,low,3.0,27",
-        "DEAD,Item DEAD,75,0,dead,,0",
+        "sku,name,on_hand,sold_last_30_days,lead_time_days,unit_cost,supplier,"
+        "status,days_left,reorder,reorder_cost,stock_value",
+        "LOW,Item LOW,3,30,,,,low,3.0,27,,",
+        "DEAD,Item DEAD,75,0,,,,dead,,0,,",
     ]
 
 
@@ -211,7 +212,7 @@ def test_main_csv_flag_writes_the_file_and_still_prints(tmp_path, capsys):
     printed = capsys.readouterr().out
     assert "A-1" in printed
     assert f"Wrote 1 rows to {out}" in printed
-    assert "A-1,Widget,3,30,low,3.0,27" in out.read_text(encoding="utf-8")
+    assert "A-1,Widget,3,30,,,,low,3.0,27,," in out.read_text(encoding="utf-8")
 
 
 def test_main_refuses_to_overwrite_the_input_file(tmp_path, capsys):

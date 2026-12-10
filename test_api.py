@@ -405,4 +405,4 @@ def test_main_refuses_a_file_and_a_url_together(tmp_path, capsys):
 def test_main_url_can_still_save_a_csv(sample_api, tmp_path):
     out = tmp_path / "report.csv"
     assert main(["--url", f"{sample_api}/items", "--csv", str(out)]) == 0
-    assert "A-1,Widget,3,30,low,3.0,27" in out.read_text(encoding="utf-8")
+    assert "A-1,Widget,3,30,,,,low,3.0,27,," in out.read_text(encoding="utf-8")
