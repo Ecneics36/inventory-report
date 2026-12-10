@@ -1,5 +1,7 @@
 # inventory-report
 
+[![tests](https://github.com/Ecneics36/inventory-report/actions/workflows/tests.yml/badge.svg)](https://github.com/Ecneics36/inventory-report/actions/workflows/tests.yml)
+
 Reads stock and recent sales from a CSV file or a web API and prints what to
 reorder now, how much and from whom, followed by the items that are not
 selling at all.
@@ -226,6 +228,31 @@ python3 inventory_report.py sample_inventory.csv --csv report.csv
   value the input didn't give is left empty, and dead rows leave `days_left`
   empty. The file is replaced if it exists, and the report is still printed.
 
+## Design decisions
+
+- **Standard library only.** The tool runs on a stock Python 3.9 with nothing
+  to install, so trying it is one command. `pytest` is needed only for the
+  tests.
+- **Exact arithmetic at the limits.** Sales rates and days of stock are
+  `Fraction`s, not floats. An item with exactly 14 days to spare is not
+  flagged at a 14-day limit, and no rounding error can tip it either way.
+- **Decimal money.** Unit costs are parsed straight into `Decimal`, so totals
+  add up to the cent. Values such as `$4.50`, `NaN` or a negative cost are
+  rejected with the row they came from.
+- **One path for both inputs.** CSV rows and JSON records go through the same
+  validation, so a file and an API holding the same items give the same
+  report.
+- **A careful API client.** The token comes from the environment, never a
+  command-line option, where it would show in shell history and process
+  lists. It is not sent over plain http except to localhost. Redirects are
+  refused, and a next-page link must stay on the site the first address
+  named. Paging stops at a loop or after 1,000 pages, responses are capped in
+  size and every request times out.
+- **Tests that check the edges.** The flagging and reorder rules are tested
+  over a grid of stock, sales and lead-time values against a whole-number
+  check that shares no arithmetic with the code. The API tests run against
+  real HTTP servers on localhost, not mocks.
+
 ## Running the tests
 
 The tests need `pytest`, which is the only thing to install:
@@ -246,8 +273,13 @@ pytest
 | `serve_sample.py` | Demo API server to try `--url` against |
 | `sample_inventory.csv` | Seven items to try first |
 | `test_*.py` | Tests for all three scripts |
+| `.github/workflows/tests.yml` | Runs the tests on GitHub for every push |
 
 ## Ideas for next steps
 
 - Support APIs paged by page number or offset, with no next link.
 - Let `--url` map an API's own field names onto the four the tool needs.
+
+## License
+
+[MIT](LICENSE)
